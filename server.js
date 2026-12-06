@@ -2,9 +2,9 @@ const express = require('express');
 const cors = require('cors');
 const path = require('path');
 const fs = require('fs');
-const yaml = require('js-yaml');
 const { WebSocketServer } = require('ws');
 const { spawn, exec } = require('child_process');
+const { parseWorkflowContent, filterSteps, buildDockerExecArgs } = require('./lib/workflow');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -63,39 +63,9 @@ app.get('/api/workflows', (req, res) => {
         const fileContent = fs.readFileSync(filePath, 'utf8');
         
         try {
-          const doc = yaml.load(fileContent);
-          if (!doc) continue;
-
-          const workflowName = doc.name || file;
-          const parsedJobs = [];
-
-          if (doc.jobs) {
-            Object.entries(doc.jobs).forEach(([jobId, jobData]) => {
-              const jobName = jobData.name || jobId;
-              const steps = (jobData.steps || []).map((step, idx) => {
-                return {
-                  id: step.id || `step-${idx + 1}`,
-                  name: step.name || step.run || step.uses || `Step ${idx + 1}`,
-                  run: step.run || null,
-                  uses: step.uses || null,
-                  env: step.env || null
-                };
-              });
-
-              parsedJobs.push({
-                id: jobId,
-                name: jobName,
-                runsOn: jobData['runs-on'] || 'ubuntu-latest',
-                steps: steps
-              });
-            });
-          }
-
-          workflows.push({
-            filename: file,
-            name: workflowName,
-            jobs: parsedJobs
-          });
+          const parsed = parseWorkflowContent(fileContent, file);
+          if (!parsed) continue;
+          workflows.push(parsed);
         } catch (parseErr) {
           console.error(`Error parsing YAML file ${file}:`, parseErr.message);
           workflows.push({
@@ -116,11 +86,10 @@ app.get('/api/workflows', (req, res) => {
 });
 
 // Helper: Run command inside Docker container and stream output
-function runStepCommand(containerName, command, onLog) {
+function runStepCommand(containerName, command, onLog, env = {}) {
   return new Promise((resolve, reject) => {
-    // Spawn docker exec sh -c "command"
-    // Use -i to run interactively, which allows streaming stdin/stdout cleanly
-    const proc = spawn('docker', ['exec', '-i', containerName, 'sh', '-c', command]);
+    const args = buildDockerExecArgs(containerName, command, env);
+    const proc = spawn('docker', args);
     
     proc.stdout.on('data', (data) => {
       onLog(data.toString());
@@ -146,9 +115,26 @@ function runStepCommand(containerName, command, onLog) {
   });
 }
 
+// GET health & Docker daemon status
+app.get('/api/health', (req, res) => {
+  exec('docker info', (err) => {
+    if (err) {
+      return res.status(503).json({ status: 'degraded', docker: false, error: 'Docker daemon is not reachable' });
+    }
+    res.json({ status: 'ok', docker: true });
+  });
+});
+
 // Start Express HTTP server
 const httpServer = app.listen(PORT, () => {
   console.log(`Server is running at http://localhost:${PORT}`);
+  exec('docker info', (err) => {
+    if (err) {
+      console.warn('[Warning] Docker daemon is not reachable. Start Docker Desktop/Engine before running jobs.');
+    } else {
+      console.log('Docker daemon is ready.');
+    }
+  });
 });
 
 // Attach WebSocket Server
@@ -162,7 +148,7 @@ wss.on('connection', (ws) => {
       const data = JSON.parse(message);
 
       if (data.type === 'run_job') {
-        const { workflowFile, jobId, runMode, targetStepId, breakpoints } = data;
+        const { workflowFile, jobId, runMode, targetStepId, breakpoints, pauseOnFailure } = data;
 
         if (!activeRepoPath) {
           ws.send(JSON.stringify({ type: 'error', message: 'No repository is configured.' }));
@@ -178,35 +164,16 @@ wss.on('connection', (ws) => {
         }
 
         const fileContent = fs.readFileSync(filePath, 'utf8');
-        const doc = yaml.load(fileContent);
-        const jobData = doc?.jobs?.[jobId];
+        const parsedWorkflow = parseWorkflowContent(fileContent, workflowFile);
+        const jobData = parsedWorkflow?.jobs?.find(j => j.id === jobId);
 
         if (!jobData) {
           ws.send(JSON.stringify({ type: 'error', message: `Job ${jobId} not found in ${workflowFile}.` }));
           return;
         }
 
-        // Extract steps
-        let steps = (jobData.steps || []).map((step, idx) => ({
-          id: step.id || `step-${idx + 1}`,
-          name: step.name || step.run || step.uses || `Step ${idx + 1}`,
-          run: step.run || null,
-          uses: step.uses || null
-        }));
-
         // Filter steps based on runMode (Phase 3 Step Runner)
-        if (runMode && targetStepId) {
-          const idx = steps.findIndex(s => s.id === targetStepId);
-          if (idx !== -1) {
-            if (runMode === 'step') {
-              steps = [steps[idx]];
-            } else if (runMode === 'until') {
-              steps = steps.slice(0, idx + 1);
-            } else if (runMode === 'from') {
-              steps = steps.slice(idx);
-            }
-          }
-        }
+        const steps = filterSteps(jobData.steps, runMode, targetStepId);
 
         // Docker container setup
         const timestamp = Date.now();
@@ -215,12 +182,14 @@ wss.on('connection', (ws) => {
 
         // Track execution state
         const executionState = {
+          jobId,
           containerName,
           steps,
           currentStepIndex: 0,
           status: 'running',
           breakpoints: breakpoints || [],
-          resolveResume: null
+          resolveResume: null,
+          skipCurrentStep: false
         };
         activeExecutions.set(ws, executionState);
 
@@ -253,14 +222,21 @@ wss.on('connection', (ws) => {
 
             const step = steps[i];
             executionState.currentStepId = step.id; // Track currently executing step ID
+            executionState.currentStepEnv = step.env || {};
 
             // Breakpoint check (Phase 4 Pausing)
             if (executionState.breakpoints.includes(step.id)) {
+              executionState.skipCurrentStep = false;
               ws.send(JSON.stringify({ type: 'pause', stepId: step.id }));
               await new Promise((resolve) => {
                 executionState.resolveResume = resolve;
               });
               executionState.resolveResume = null;
+
+              if (executionState.skipCurrentStep) {
+                executionState.skipCurrentStep = false;
+                continue;
+              }
             }
 
             ws.send(JSON.stringify({ type: 'step_start', jobId, stepId: step.id }));
@@ -278,7 +254,7 @@ wss.on('connection', (ws) => {
                 ws.send(JSON.stringify({ type: 'step_log', jobId, stepId: step.id, data: `$ ${step.run}\n` }));
                 await runStepCommand(containerName, step.run, (logData) => {
                   ws.send(JSON.stringify({ type: 'step_log', jobId, stepId: step.id, data: logData }));
-                });
+                }, step.env);
                 const duration = ((Date.now() - startTime) / 1000).toFixed(1) + 's';
                 ws.send(JSON.stringify({ type: 'step_end', jobId, stepId: step.id, status: 'success', duration, exitCode: 0 }));
               } catch (stepErr) {
@@ -286,6 +262,21 @@ wss.on('connection', (ws) => {
                 const exitCode = stepErr.code !== undefined ? stepErr.code : 1;
                 ws.send(JSON.stringify({ type: 'step_log', jobId, stepId: step.id, data: `\n[Error] Step failed: ${stepErr.message}\n` }));
                 ws.send(JSON.stringify({ type: 'step_end', jobId, stepId: step.id, status: 'failed', duration, exitCode }));
+
+                if (pauseOnFailure) {
+                  executionState.skipCurrentStep = false;
+                  ws.send(JSON.stringify({ type: 'pause', stepId: step.id, reason: 'failure' }));
+                  await new Promise((resolve) => {
+                    executionState.resolveResume = resolve;
+                  });
+                  executionState.resolveResume = null;
+
+                  if (executionState.skipCurrentStep) {
+                    executionState.skipCurrentStep = false;
+                    continue;
+                  }
+                }
+
                 jobSuccess = false;
                 break; // Stop running further steps
               }
@@ -308,6 +299,36 @@ wss.on('connection', (ws) => {
         if (execution && execution.resolveResume) {
           execution.resolveResume();
         }
+      } else if (data.type === 'retry_step') {
+        const execution = activeExecutions.get(ws);
+        if (execution && execution.resolveResume) {
+          const { cmd } = data;
+          const { containerName, jobId } = execution;
+          const targetId = execution.currentStepId || 'debug';
+          const startTime = Date.now();
+
+          ws.send(JSON.stringify({ type: 'step_start', jobId, stepId: targetId }));
+          ws.send(JSON.stringify({ type: 'step_log', jobId, stepId: targetId, data: `$ ${cmd}\n` }));
+
+          try {
+            await runStepCommand(containerName, cmd, (logData) => {
+              ws.send(JSON.stringify({ type: 'step_log', jobId, stepId: targetId, data: logData }));
+            }, execution.currentStepEnv);
+            const duration = ((Date.now() - startTime) / 1000).toFixed(1) + 's';
+            ws.send(JSON.stringify({ type: 'step_end', jobId, stepId: targetId, status: 'success', duration, exitCode: 0 }));
+            ws.send(JSON.stringify({ type: 'retry_end', status: 'success' }));
+            execution.skipCurrentStep = true;
+            execution.resolveResume();
+          } catch (stepErr) {
+            const duration = ((Date.now() - startTime) / 1000).toFixed(1) + 's';
+            const exitCode = stepErr.code !== undefined ? stepErr.code : 1;
+            ws.send(JSON.stringify({ type: 'step_log', jobId, stepId: targetId, data: `\n[Error] Step failed: ${stepErr.message}\n` }));
+            ws.send(JSON.stringify({ type: 'step_end', jobId, stepId: targetId, status: 'failed', duration, exitCode }));
+            ws.send(JSON.stringify({ type: 'retry_end', status: 'failed' }));
+          }
+        } else {
+          ws.send(JSON.stringify({ type: 'error', message: 'Runner is not paused or container is not active.' }));
+        }
       } else if (data.type === 'exec_cmd') {
         const execution = activeExecutions.get(ws);
         if (execution && execution.resolveResume) {
@@ -315,7 +336,7 @@ wss.on('connection', (ws) => {
           const containerName = execution.containerName;
           const targetId = execution.currentStepId || 'debug';
           
-          const proc = spawn('docker', ['exec', '-i', containerName, 'sh', '-c', cmd]);
+          const proc = spawn('docker', buildDockerExecArgs(containerName, cmd, execution.currentStepEnv));
           
           proc.stdout.on('data', (logData) => {
             ws.send(JSON.stringify({ type: 'step_log', jobId: execution.jobId || '', stepId: targetId, data: logData.toString() }));

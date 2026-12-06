@@ -30,7 +30,13 @@
     <section class="panel run-panel">
       <div class="run-header">
         <h2 id="activeJobTitle">No Job Selected</h2>
-        <button id="runJobBtn" disabled>Run Job</button>
+        <div class="run-header-controls">
+          <label class="pause-toggle">
+            <input type="checkbox" id="pauseOnFailureToggle" checked />
+            Pause on Failure
+          </label>
+          <button id="runJobBtn" disabled>Run Job</button>
+        </div>
       </div>
 
       <!-- Step Scoped Execution Actions (Phase 3) -->

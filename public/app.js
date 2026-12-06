@@ -15,6 +15,7 @@ const loadWorkflowsBtn = document.getElementById('loadWorkflowsBtn');
 const statusMessage = document.getElementById('statusMessage');
 const workflowList = document.getElementById('workflowList');
 const activeJobTitle = document.getElementById('activeJobTitle');
+const pauseOnFailureToggle = document.getElementById('pauseOnFailureToggle');
 const runJobBtn = document.getElementById('runJobBtn');
 const stepsList = document.getElementById('stepsList');
 const logsTerminal = document.getElementById('logsTerminal');
@@ -316,7 +317,8 @@ function startJobExecution(runMode = 'all') {
       jobId: selectedJob.id,
       runMode: runMode,
       targetStepId: targetStepId,
-      breakpoints: Array.from(activeBreakpoints)
+      breakpoints: Array.from(activeBreakpoints),
+      pauseOnFailure: pauseOnFailureToggle.checked
     }));
   };
 
@@ -361,14 +363,20 @@ function startJobExecution(runMode = 'all') {
           break;
 
         case 'pause':
-          combinedLogs += `\n[LocalRunner] Breakpoint hit! Execution paused before step: ${msg.stepId}\n`;
-          stepLogs[msg.stepId] = (stepLogs[msg.stepId] || '') + `\n[LocalRunner] Breakpoint hit! Execution paused. Live terminal is active below.\n`;
+          const isFailurePause = msg.reason === 'failure';
+          const pauseMsg = isFailurePause
+            ? `\n[LocalRunner] Step failed! Execution paused for debugging on step: ${msg.stepId}\n`
+            : `\n[LocalRunner] Breakpoint hit! Execution paused before step: ${msg.stepId}\n`;
+          combinedLogs += pauseMsg;
+          stepLogs[msg.stepId] = (stepLogs[msg.stepId] || '') + pauseMsg;
           updateLogsView();
           
-          // Update badge
-          const pauseBadge = document.getElementById(`step-badge-${msg.stepId}`);
-          if (pauseBadge) {
-            pauseBadge.className = 'step-badge badge-running';
+          // Update badge (keep failed badge if paused due to failure)
+          if (!isFailurePause) {
+            const pauseBadge = document.getElementById(`step-badge-${msg.stepId}`);
+            if (pauseBadge) {
+              pauseBadge.className = 'step-badge badge-running';
+            }
           }
           
           // Show debugger UI
@@ -382,7 +390,9 @@ function startJobExecution(runMode = 'all') {
           activePausedStepId = msg.stepId;
           const currentStep = selectedJob.steps.find(s => s.id === msg.stepId);
           if (currentStep) {
-            debugStepTitle.textContent = `Paused before step: ${currentStep.name}`;
+            debugStepTitle.textContent = isFailurePause
+              ? `Paused after failure: ${currentStep.name}`
+              : `Paused before step: ${currentStep.name}`;
             if (currentStep.run) {
               debugCommandInput.value = currentStep.run;
               debugCommandInput.setAttribute('readonly', 'true'); // Start read-only until Edit is clicked
